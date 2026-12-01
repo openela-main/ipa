@@ -1,0 +1,468 @@
+From 1cac27d780ff685d75f5e0a7357dceff459c3a47 Mon Sep 17 00:00:00 2001
+From: Alan Latteri <alan@instinctual.la>
+Date: Thu, 29 Oct 2026 02:16:47 -0700
+Subject: [PATCH] adtrust: serve DCE/RPC over TCP with a standalone
+ samba-dcerpcd
+
+Samba 4.16 replaced the forked RPC daemons with samba-dcerpcd and
+removed the 'rpc_daemon' and 'rpc_server' options. The trust controller
+template still carried them, so they were silently ignored and, because
+smbd only starts samba-dcerpcd on demand as a named pipe helper, an IPA
+trust controller has not listened on the endpoint mapper port 135/tcp
+or the dynamic RPC port range since. That went unnoticed because
+winbind on IPA domain members fell back to NETLOGON and LSA over
+ncacn_np (port 445).
+
+Samba 4.23.9 and 4.24.2 (bug 15987) stop winbind from falling back to
+named pipes for AD-type domains, which includes the IPA domain. Members
+on those versions log
+
+  cm_connect_netlogon: Unable to connect to DC ... over TCP/IP:
+  NT_STATUS_CONNECTION_REFUSED.
+  Please check your firewall if it allows connections to port 135 and
+  port range 49152-65535 over TCP/IP!
+
+cannot set up idmap and all SMB authentication against them fails.
+
+Run samba-dcerpcd as a standalone daemon on trust controllers:
+
+- replace the obsolete rpc_daemon/rpc_server lines in the registry
+  template with 'rpc start on demand helpers = no', which samba-dcerpcd
+  requires to start standalone
+- write an ipa-dcerpcd.service unit and a drop-in for the smb service
+  (Requires/After, PartOf the other way) from templates, like the httpd
+  drop-in, so that ipactl keeps starting and stopping both together;
+  platform specific unit name and samba-dcerpcd path come from
+  ipaplatform. The unit sets KRB5CCNAME like the smb service does, as
+  ipasam in the RPC workers authenticates with the CIFS principal and
+  must not do that in the default credential cache of root
+- apply the same registry and unit changes in ipa-server-upgrade so
+  existing trust controllers are fixed without re-running
+  ipa-adtrust-install. The unit is set up before on-demand helpers are
+  switched off, so a failure keeps the old mode; afterwards winbind and
+  smb are stopped and started, as a helper still held by either keeps
+  the samba-dcerpcd pid file and the standalone daemon would not start
+- remove the unit and drop-in on uninstall, include them in backups
+- document the actual dynamic RPC port range in ipa-adtrust-install(1);
+  1024-1300 was the range of the removed epmd daemon
+- drop the xfail for the NTLM tests in test_smb.py; they failed for this
+  reason and the strict xfail would otherwise turn into XPASS failures
+
+With SELinux enforcing this needs the policy change that lets systemd
+run samba-dcerpcd (freeipa PR 8672).
+
+Fixes: https://codeberg.org/freeipa/freeipa/issues/10101
+Related: https://codeberg.org/freeipa/freeipa/issues/9999
+Assisted-by: Claude Fable 5.1 (Anthropic)
+Signed-off-by: Alan Latteri <alan@instinctual.la>
+---
+ install/share/Makefile.am                  |  2 +
+ install/share/ipa-dcerpcd.service.template | 21 +++++++
+ install/share/ipa-smb.conf.template        |  9 +++
+ install/share/smb.conf.registry.template   | 10 +---
+ install/tools/man/ipa-adtrust-install.1    |  6 +-
+ ipaplatform/base/paths.py                  |  4 ++
+ ipaplatform/debian/paths.py                |  3 +
+ ipaserver/install/adtrustinstance.py       | 62 ++++++++++++++++++++
+ ipaserver/install/ipa_backup.py            |  2 +
+ ipaserver/install/server/upgrade.py        | 67 ++++++++++++++++++++++
+ ipatests/test_integration/test_smb.py      | 35 +----------
+ 11 files changed, 178 insertions(+), 43 deletions(-)
+ create mode 100644 install/share/ipa-dcerpcd.service.template
+ create mode 100644 install/share/ipa-smb.conf.template
+
+diff --git a/install/share/Makefile.am b/install/share/Makefile.am
+index bb2eb7531b0..3f81da96f58 100644
+--- a/install/share/Makefile.am
++++ b/install/share/Makefile.am
+@@ -60,6 +60,8 @@ dist_app_DATA =				\
+ 	freeipa-server.template		\
+ 	smb.conf.template		\
+ 	smb.conf.registry.template		\
++	ipa-dcerpcd.service.template	\
++	ipa-smb.conf.template		\
+ 	smb.conf.empty			\
+ 	referint-conf.ldif		\
+ 	dna.ldif			\
+diff --git a/install/share/ipa-dcerpcd.service.template b/install/share/ipa-dcerpcd.service.template
+new file mode 100644
+index 00000000000..326d7abf933
+--- /dev/null
++++ b/install/share/ipa-dcerpcd.service.template
+@@ -0,0 +1,21 @@
++# This file is managed by ipa-adtrust-install. Do not edit.
++#
++# Samba >= 4.16 serves DCE/RPC (the endpoint mapper on TCP port 135 and
++# NETLOGON/LSA/SAMR on ports from 'rpc server dynamic port range') from
++# samba-dcerpcd. smbd only starts it on demand as a named-pipe helper,
++# so an IPA trust controller runs it as a standalone daemon.
++[Unit]
++Description=Samba DCE/RPC daemon for IPA trust controller
++Documentation=man:samba-dcerpcd(8) man:ipa-adtrust-install(1)
++Wants=network-online.target
++After=network.target network-online.target
++PartOf=$SMB_UNIT
++
++[Service]
++Type=notify
++# Same credential cache as the smb service: ipasam authenticates to LDAP
++# with the CIFS service principal and must not use the default cache of root
++Environment=KRB5CCNAME=FILE:$KRB5CC_SAMBA
++ExecStart=$SAMBA_DCERPCD --libexec-rpcds --foreground --no-process-group
++Restart=on-failure
++RestartSec=5
+diff --git a/install/share/ipa-smb.conf.template b/install/share/ipa-smb.conf.template
+new file mode 100644
+index 00000000000..fdbfedd5c79
+--- /dev/null
++++ b/install/share/ipa-smb.conf.template
+@@ -0,0 +1,9 @@
++# This file is managed by ipa-adtrust-install. Do not edit.
++#
++# Start the standalone samba-dcerpcd before smbd. With
++# 'rpc start on demand helpers = no' in the Samba configuration smbd does
++# not start RPC helpers itself, so without this unit no DCE/RPC endpoint,
++# named pipe or TCP, would be served.
++[Unit]
++Requires=$DCERPCD_UNIT
++After=$DCERPCD_UNIT
+diff --git a/install/share/smb.conf.registry.template b/install/share/smb.conf.registry.template
+index 1d1d1216166..7c9819a9810 100644
+--- a/install/share/smb.conf.registry.template
++++ b/install/share/smb.conf.registry.template
+@@ -20,15 +20,7 @@ ldap suffix = $SUFFIX
+ ldap user suffix = cn=users,cn=accounts
+ ldap group suffix = cn=groups,cn=accounts
+ ldap machine suffix = cn=computers,cn=accounts
+-rpc_server:epmapper = external
+-rpc_server:lsarpc = external
+-rpc_server:lsass = external
+-rpc_server:lsasd = external
+-rpc_server:samr = external
+-rpc_server:netlogon = external
+-rpc_server:tcpip = yes
+-rpc_daemon:epmd = fork
+-rpc_daemon:lsasd = fork
++rpc start on demand helpers = no
+ idmap config * : backend = tdb
+ idmap config * : range =  0 - 0
+ idmap config $NETBIOS_NAME : backend = sss
+diff --git a/install/tools/man/ipa-adtrust-install.1 b/install/tools/man/ipa-adtrust-install.1
+index f2ecc42b0bf..2f15b11c778 100644
+--- a/install/tools/man/ipa-adtrust-install.1
++++ b/install/tools/man/ipa-adtrust-install.1
+@@ -46,8 +46,10 @@ the following ports to be open to allow IPA and Active Directory to communicate
+ .IP
+ \(bu 445/tcp Microsoft-DS
+ .IP
+-\(bu 1024/tcp through 1300/tcp to allow EPMAP on port 135/tcp to create a TCP listener based
+-on an incoming request.
++\(bu 49152/tcp through 65535/tcp, the dynamic port range used by the RPC services
++(NETLOGON, LSA, SAMR) that the endpoint mapper on port 135/tcp refers clients to. The
++range can be narrowed with the Samba option \fBrpc server dynamic port range\fR,
++see smb.conf(5).
+ .IP
+ \(bu 3268/tcp Microsoft-GC
+ .TP
+diff --git a/ipaplatform/base/paths.py b/ipaplatform/base/paths.py
+index a291248be8f..8e290a76a11 100644
+--- a/ipaplatform/base/paths.py
++++ b/ipaplatform/base/paths.py
+@@ -140,6 +140,7 @@ class BasePathNamespace:
+     RESOLV_CONF = "/etc/resolv.conf"
+     SAMBA_KEYTAB = "/etc/samba/samba.keytab"
+     SMB_CONF = "/etc/samba/smb.conf"
++    SAMBA_DCERPCD = "/usr/libexec/samba/samba-dcerpcd"
+     LIMITS_CONF = "/etc/security/limits.conf"
+     SSH_CONFIG_DIR = "/etc/ssh"
+     SSH_CONFIG = "/etc/ssh/ssh_config"
+@@ -171,6 +172,9 @@ class BasePathNamespace:
+     ETC_SYSTEMD_SYSTEM_DIR = "/etc/systemd/system/"
+     SYSTEMD_SYSTEM_HTTPD_D_DIR = "/etc/systemd/system/httpd.service.d/"
+     SYSTEMD_SYSTEM_HTTPD_IPA_CONF = "/etc/systemd/system/httpd.service.d/ipa.conf"
++    SYSTEMD_SYSTEM_SMB_D_DIR = "/etc/systemd/system/smb.service.d/"
++    SYSTEMD_SYSTEM_SMB_IPA_CONF = "/etc/systemd/system/smb.service.d/ipa.conf"
++    SYSTEMD_IPA_DCERPCD_SERVICE = "/etc/systemd/system/ipa-dcerpcd.service"
+     SYSTEMD_CERTMONGER_SERVICE = "/etc/systemd/system/multi-user.target.wants/certmonger.service"
+     SYSTEMD_IPA_SERVICE = "/etc/systemd/system/multi-user.target.wants/ipa.service"
+     SYSTEMD_SSSD_SERVICE = "/etc/systemd/system/multi-user.target.wants/sssd.service"
+diff --git a/ipaplatform/debian/paths.py b/ipaplatform/debian/paths.py
+index e3a10a0a627..21dd40e37f6 100644
+--- a/ipaplatform/debian/paths.py
++++ b/ipaplatform/debian/paths.py
+@@ -45,6 +45,7 @@ class DebianPathNamespace(BasePathNamespace):
+     OPENSSL_CERTS_DIR = "/usr/lib/ssl/certs"
+     OPENSSL_PRIVATE_DIR = "/usr/lib/ssl/private"
+     SAMBA_LOCKDIR = "/run/samba"
++    SAMBA_DCERPCD = "/usr/lib/{0}/samba/samba-dcerpcd".format(MULTIARCH)
+     ETC_DEBIAN_VERSION = "/etc/debian_version"
+     # Old versions of freeipa wrote all trusted certificates to a single
+     # file, which is not supported by ca-certificates.
+@@ -71,6 +72,8 @@ class DebianPathNamespace(BasePathNamespace):
+     BIN_TOMCAT = "/usr/share/tomcat9/bin/version.sh"
+     SYSTEMD_SYSTEM_HTTPD_D_DIR = "/etc/systemd/system/apache2.service.d/"
+     SYSTEMD_SYSTEM_HTTPD_IPA_CONF = "/etc/systemd/system/apache2.service.d/ipa.conf"
++    SYSTEMD_SYSTEM_SMB_D_DIR = "/etc/systemd/system/smbd.service.d/"
++    SYSTEMD_SYSTEM_SMB_IPA_CONF = "/etc/systemd/system/smbd.service.d/ipa.conf"
+     DNSSEC_TRUSTED_KEY = "/etc/bind/trusted-key.key"
+     GSSAPI_SESSION_KEY = "/etc/apache2/ipa/ipasession.key"
+     OLD_KRA_AGENT_PEM = "/etc/apache2/nssdb/kra-agent.pem"
+diff --git a/ipaserver/install/adtrustinstance.py b/ipaserver/install/adtrustinstance.py
+index 57de93efa52..d1047b29df5 100644
+--- a/ipaserver/install/adtrustinstance.py
++++ b/ipaserver/install/adtrustinstance.py
+@@ -81,6 +81,60 @@ def check_inst():
+ 
+     return True
+ 
++
++def configure_dcerpcd_service():
++    """Run samba-dcerpcd as a standalone daemon together with smbd
++
++    Since Samba 4.16 all DCE/RPC services of a member or classic DC are
++    provided by samba-dcerpcd. By default smbd starts it on demand as a
++    named pipe helper only, so nothing listens on the endpoint mapper
++    port 135/tcp or the dynamic RPC port range. Winbind on IPA domain
++    members requires NETLOGON and LSA over TCP/IP since Samba 4.23.9 and
++    4.24.2 (Samba bug 15987), so the trust controller has to run
++    samba-dcerpcd standalone, which also requires
++    'rpc start on demand helpers = no' in the Samba configuration.
++
++    Write a systemd unit for samba-dcerpcd and a drop-in which makes the
++    smb service require it, so that ipactl keeps managing both together.
++    """
++    if not os.path.isfile(paths.SAMBA_DCERPCD):
++        raise RuntimeError(
++            "%s not found, cannot configure the samba-dcerpcd service"
++            % paths.SAMBA_DCERPCD)
++
++    smb_unit = services.service('smb', api).systemd_name
++    dcerpcd_unit = os.path.basename(paths.SYSTEMD_IPA_DCERPCD_SERVICE)
++
++    ipautil.copy_template_file(
++        os.path.join(paths.USR_SHARE_IPA_DIR, 'ipa-dcerpcd.service.template'),
++        paths.SYSTEMD_IPA_DCERPCD_SERVICE,
++        dict(SAMBA_DCERPCD=paths.SAMBA_DCERPCD, SMB_UNIT=smb_unit,
++             KRB5CC_SAMBA=paths.KRB5CC_SAMBA)
++    )
++    os.chmod(paths.SYSTEMD_IPA_DCERPCD_SERVICE, 0o644)
++    tasks.restore_context(paths.SYSTEMD_IPA_DCERPCD_SERVICE)
++
++    if not os.path.exists(paths.SYSTEMD_SYSTEM_SMB_D_DIR):
++        os.mkdir(paths.SYSTEMD_SYSTEM_SMB_D_DIR, 0o755)
++    ipautil.copy_template_file(
++        os.path.join(paths.USR_SHARE_IPA_DIR, 'ipa-smb.conf.template'),
++        paths.SYSTEMD_SYSTEM_SMB_IPA_CONF,
++        dict(DCERPCD_UNIT=dcerpcd_unit)
++    )
++    os.chmod(paths.SYSTEMD_SYSTEM_SMB_IPA_CONF, 0o644)
++    tasks.restore_context(paths.SYSTEMD_SYSTEM_SMB_IPA_CONF)
++
++    tasks.systemd_daemon_reload()
++
++
++def remove_dcerpcd_service():
++    """Remove the samba-dcerpcd unit and the smb service drop-in"""
++    ipautil.remove_file(paths.SYSTEMD_SYSTEM_SMB_IPA_CONF)
++    ipautil.remove_directory(paths.SYSTEMD_SYSTEM_SMB_D_DIR)
++    ipautil.remove_file(paths.SYSTEMD_IPA_DCERPCD_SERVICE)
++    tasks.systemd_daemon_reload()
++
++
+ def ipa_smb_conf_exists():
+     try:
+         conf_fd = open(paths.SMB_CONF, 'r')
+@@ -595,6 +649,9 @@ def __write_smb_registry(self):
+     def __map_Guests_to_nobody(self):
+         map_Guests_to_nobody()
+ 
++    def __configure_dcerpcd(self):
++        configure_dcerpcd_service()
++
+     def __setup_group_membership(self):
+         # Add the CIFS and host principals to the 'adtrust agents' group
+         # as 389-ds only operates with GroupOfNames, we have to use
+@@ -873,6 +930,8 @@ def create_instance(self):
+             self.step("retrieve local idmap range",
+                       self.__retrieve_local_range)
+             self.step("writing samba config file", self.__write_smb_conf)
++            self.step("configuring samba-dcerpcd service",
++                      self.__configure_dcerpcd)
+             self.step("creating samba config registry",
+                       self.__write_smb_registry)
+             self.step("adding cifs Kerberos principal",
+@@ -941,6 +1000,9 @@ def uninstall(self):
+         # Since we do not guarantee restoring back to working samba state,
+         # we should not restore smb.conf
+ 
++        # Remove samba-dcerpcd unit and the smb service drop-in
++        remove_dcerpcd_service()
++
+         # Restore the state of affected selinux booleans
+         boolean_states = {name: self.restore_state(name)
+                           for name in constants.SELINUX_BOOLEAN_ADTRUST}
+diff --git a/ipaserver/install/ipa_backup.py b/ipaserver/install/ipa_backup.py
+index 592f0da2982..bd4ca339633 100644
+--- a/ipaserver/install/ipa_backup.py
++++ b/ipaserver/install/ipa_backup.py
+@@ -173,6 +173,8 @@ class Backup(admintool.AdminTool):
+         paths.CACERT_PEM,
+         paths.SYSTEMD_IPA_SERVICE,
+         paths.SYSTEMD_SYSTEM_HTTPD_IPA_CONF,
++        paths.SYSTEMD_SYSTEM_SMB_IPA_CONF,
++        paths.SYSTEMD_IPA_DCERPCD_SERVICE,
+         paths.SYSTEMD_SSSD_SERVICE,
+         paths.SYSTEMD_CERTMONGER_SERVICE,
+         paths.SYSTEMD_PKI_TOMCAT_SERVICE,
+diff --git a/ipaserver/install/server/upgrade.py b/ipaserver/install/server/upgrade.py
+index d6880c6c964..fb14986f052 100644
+--- a/ipaserver/install/server/upgrade.py
++++ b/ipaserver/install/server/upgrade.py
+@@ -358,6 +358,73 @@ def upgrade_adtrust_config():
+         if e.returncode != 255:
+             logger.warning("Error updating Samba registry: %s", e)
+ 
++    logger.info("[Configure samba-dcerpcd to serve DCE/RPC over TCP/IP]")
++
++    # Samba 4.16 removed the 'rpc_daemon' and 'rpc_server' options together
++    # with the forked epmd/lsasd daemons they configured. Since then nothing
++    # has listened on the endpoint mapper port, which winbind on IPA domain
++    # members requires since Samba 4.23.9 and 4.24.2. Run samba-dcerpcd as
++    # a standalone daemon instead and remove the dead options.
++    dcerpcd_configured = all(
++        os.path.exists(f) for f in (paths.SYSTEMD_IPA_DCERPCD_SERVICE,
++                                    paths.SYSTEMD_SYSTEM_SMB_IPA_CONF)
++    )
++
++    # The unit comes first: once 'rpc start on demand helpers' is off,
++    # smbd and winbindd no longer start RPC helpers themselves and only the
++    # standalone samba-dcerpcd serves RPC, named pipes included. Keep the
++    # old mode if the unit cannot be set up.
++    try:
++        adtrustinstance.configure_dcerpcd_service()
++    except Exception as e:
++        logger.warning("Error configuring samba-dcerpcd service, keeping "
++                       "on-demand RPC helpers: %s", e)
++        return
++
++    for param in ("rpc_server:epmapper", "rpc_server:lsarpc",
++                  "rpc_server:lsass", "rpc_server:lsasd",
++                  "rpc_server:samr", "rpc_server:netlogon",
++                  "rpc_server:tcpip", "rpc_daemon:epmd",
++                  "rpc_daemon:lsasd"):
++        args = [paths.NET, "conf", "delparm", "global", param]
++        try:
++            ipautil.run(args)
++        except ipautil.CalledProcessError as e:
++            # the parameter is not set, nothing to do
++            logger.debug("Samba registry parameter '%s' not removed: %s",
++                         param, e)
++
++    args = [paths.NET, "conf", "setparm", "global",
++            "rpc start on demand helpers", "no"]
++    try:
++        ipautil.run(args)
++    except ipautil.CalledProcessError as e:
++        # do not leave the smb service requiring a samba-dcerpcd that
++        # refuses to start while on-demand helpers are still enabled
++        logger.warning("Error updating Samba registry, keeping on-demand "
++                       "RPC helpers: %s", e)
++        if not dcerpcd_configured:
++            adtrustinstance.remove_dcerpcd_service()
++        return
++
++    if not dcerpcd_configured:
++        # Switch the running services to the standalone samba-dcerpcd.
++        # Both have to be stopped first: an on-demand helper still held by
++        # winbindd or smbd keeps the samba-dcerpcd pid file, and the
++        # standalone daemon then refuses to start.
++        smb = services.service('smb', api)
++        winbind = services.service('winbind', api)
++        was_running = smb.is_running() or winbind.is_running()
++        if was_running:
++            try:
++                winbind.stop()
++                smb.stop()
++                smb.start()
++                winbind.start()
++            except Exception as e:
++                logger.warning("Error restarting CIFS services: %s", e)
++
++
+ def ca_configure_profiles_acl(ca):
+     logger.info('[Authorizing RA Agent to modify profiles]')
+ 
+diff --git a/ipatests/test_integration/test_smb.py b/ipatests/test_integration/test_smb.py
+index 07ea185ce8f..17f135faddf 100644
+--- a/ipatests/test_integration/test_smb.py
++++ b/ipatests/test_integration/test_smb.py
+@@ -20,7 +20,6 @@
+ from ipaplatform.osinfo import osinfo
+ from ipaplatform.paths import paths
+ from ipatests.pytest_ipa.integration import skip_if_fips
+-from ipatests.util import xfail_context
+ 
+ 
+ def wait_smbd_functional(host):
+@@ -418,22 +417,6 @@ def check_repeated_smb_mount(self, options):
+             self.cleanup_mount(mountpoint)
+             self.smbserver.run_command(['rm', '-f', test_file_server_path])
+ 
+-    def ntlm_failure(self):
+-        """
+-        Check the samba version and return true if the NTLM
+-        authentication is expected to fail with this version.
+-        """
+-        result = self.smbclient.run_command(["smbclient", "-V"]).stdout_text
+-        # Output has the format: Version 4.23.7
+-        version = result.split()[1]
+-        samba = tasks.parse_version(version)
+-        # Versions 4.23.9 and above, 4.24.2 and above fail the test
+-        if tasks.parse_version('4.23.9') <= samba < tasks.parse_version('4.24'):
+-            return True
+-        elif samba >= tasks.parse_version('4.24.2'):
+-            return True
+-        return False
+-
+     @skip_if_fips()
+     def test_ntlm_authentication_with_auto_domain(self):
+         """Repeatedly try to authenticate with username and password with
+@@ -449,11 +432,7 @@ def test_ntlm_authentication_with_auto_domain(self):
+             password=self.ipa_user1_password
+         )
+ 
+-        with xfail_context(
+-            self.ntlm_failure,
+-            reason="https://codeberg.org/freeipa/freeipa/issues/9999"
+-        ):
+-            self.check_repeated_smb_mount(mount_options)
++        self.check_repeated_smb_mount(mount_options)
+ 
+     @skip_if_fips()
+     def test_ntlm_authentication_with_upn_with_lowercase_domain(self):
+@@ -464,11 +443,7 @@ def test_ntlm_authentication_with_upn_with_lowercase_domain(self):
+             password=self.ipa_user1_password,
+             domain=self.master.domain.name.lower()
+         )
+-        with xfail_context(
+-            self.ntlm_failure,
+-            reason="https://codeberg.org/freeipa/freeipa/issues/9999"
+-        ):
+-            self.check_repeated_smb_mount(mount_options)
++        self.check_repeated_smb_mount(mount_options)
+ 
+     @skip_if_fips()
+     def test_ntlm_authentication_with_upn_with_uppercase_domain(self):
+@@ -479,11 +454,7 @@ def test_ntlm_authentication_with_upn_with_uppercase_domain(self):
+             password=self.ipa_user1_password,
+             domain=self.master.domain.name.upper()
+         )
+-        with xfail_context(
+-            self.ntlm_failure,
+-            reason="https://codeberg.org/freeipa/freeipa/issues/9999"
+-        ):
+-            self.check_repeated_smb_mount(mount_options)
++        self.check_repeated_smb_mount(mount_options)
+ 
+     def test_uninstall_samba(self):
+         self.smbserver.run_command(['ipa-client-samba', '--uninstall', '-U'])

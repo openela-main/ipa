@@ -228,7 +228,7 @@
 
 Name:           %{package_name}
 Version:        %{IPA_VERSION}
-Release:        1%{?rc_version:.%rc_version}%{?dist}.1
+Release:        1%{?rc_version:.%rc_version}%{?dist}.2
 Summary:        The Identity, Policy and Audit system
 
 License:        GPL-3.0-or-later
@@ -278,6 +278,17 @@ Patch0014:      0014-webui-remove-redirect-from-password-reset-page.patch
 Patch0015:      0015-ipatests-skip-test_external_ca_with_too_small_key-in.patch
 Patch0016:      0016-ipatests-remove-userspace-fake-FIPS-mode.patch
 Patch0017:      0017-ipatests-refresh-SSSD-cache-on-SSH-target-in-test_hb.patch
+Patch0018:      0018-kdb-fix-password-expiration-exemptions-for-passwordl.patch
+Patch0019:      0019-adtrust-serve-DCE-RPC-over-TCP-with-a-standalone-sam.patch
+Patch0020:      0020-selinux-let-systemd-run-samba-dcerpcd-on-a-trust-con.patch
+Patch0021:      0021-Password-expiration-changes.patch
+Patch0022:      0022-CVE-2026-108122.patch
+Patch0023:      0023-CVE-2026-107934.patch
+Patch0024:      0024-CVE-2026-102498.patch
+Patch0025:      0025-CVE-2026-90958.patch
+Patch0026:      0026-CVE-2026-109159.patch
+Patch0027:      0027-CVE-2026-115423.patch
+Patch0028:      0028-ipa-backup-backup-samba-registry-files.patch
 Patch1001:      1001-Change-branding-to-IPA-and-Identity-Management.patch
 %endif
 %endif
@@ -2074,6 +2085,17 @@ fi
 %endif
 
 %changelog
+* Thu Nov 12 2026 Florence Blanc-Renaud <flo@redhat.com> - 4.13.4-1.2
+- Resolves: RHEL-302637 CVE-2026-115423 freeipa: ipa: freeipa: unrestricted secret-attribute SEARCH grant permits authenticated value reconstruction
+- Resolves: RHEL-280599 CVE-2026-109159 ipa: FreeIPA: targattrfilters restriction on service creation does not prevent unconstrained-delegation principals from working regardless of directory location 
+- Resolves: RHEL-280577 CVE-2026-90958 ipa: FreeIPA: SMB/NTLM authentication bypasses account lockout (krbLoginFailedCount not incremented)
+- Resolves: RHEL-279602 CVE-2026-108122 ipa: freeipa: predictable all-zero NT hash accepted for Samba pass-the-hash authentication when NTHash generation is disabled
+- Resolves: RHEL-279083 CVE-2026-107934 ipa: FreeIPA: krbPrincipalMatch uniqueness bypass via whitespace-padded Kerberos principal names (incomplete fix of CVE-2025-4404 / CVE-2025-7493)
+- Resolves: RHEL-272412 CVE-2026-102498 ipa: FreeIPA: anonymous VLV proxy ACI and delegated cn=config Add permission allow unauthenticated LDAP client to assume the admin identity
+- Resolves: RHEL-302704 Trust controller does not serve DCE/RPC over TCP (no endpoint mapper on 135); Samba 4.23 IPA members fail with NT_STATUS_CONNECTION_REFUSED and SMB auth breaks
+- Resolves: RHEL-285737 kadmin/changepw exemption is bypassed by the new ipa_kdcpolicy_check_as() password-expiration check
+- Resolves: RHEL-88468 ipa user-add allows setting password expiration
+
 * Fri Oct 09 2026 Florence Blanc-Renaud <flo@redhat.com> - 4.13.4-1.1
 - Resolves: RHEL-256015 CVE-2026-86593 ipa: FreeIPA: Unauthenticated DoS in session endpoints (login_password, change_password, sync_token) via Unbounded Request Body
 - Resolves: RHEL-277812 Include latest fixes in python3-ipatests package

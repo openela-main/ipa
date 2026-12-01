@@ -1,0 +1,40 @@
+From e77f0189254e315c873778c79262da40596a288c Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Vin=C3=ADcius=20Ferr=C3=A3o?=
+ <2031761+viniciusferrao@users.noreply.github.com>
+Date: Thu, 29 Oct 2026 11:56:15 -0300
+Subject: [PATCH] selinux: let systemd run samba-dcerpcd on a trust controller
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Related: https://codeberg.org/freeipa/freeipa/issues/10101
+Assisted-by: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Vinícius Ferrão <2031761+viniciusferrao@users.noreply.github.com>
+---
+ selinux/ipa.te | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/selinux/ipa.te b/selinux/ipa.te
+index ca13d5b7c04..0ca7ff68621 100644
+--- a/selinux/ipa.te
++++ b/selinux/ipa.te
+@@ -251,6 +251,19 @@ optional_policy(`
+         ipa_read_public_pki(samba_net_t)
+ ')
+ 
++# ipa-dcerpcd.service runs samba-dcerpcd, which listens on 135 and on
++# "rpc server dynamic port range", and writes /run/samba/krb5cc_samba.
++optional_policy(`
++    gen_require(`
++        type samba_dcerpcd_t, samba_dcerpcd_exec_t, smbd_var_run_t;
++    ')
++        init_daemon_domain(samba_dcerpcd_t, samba_dcerpcd_exec_t)
++        allow samba_dcerpcd_t self:tcp_socket { listen accept };
++        corenet_tcp_bind_epmap_port(samba_dcerpcd_t)
++        corenet_tcp_bind_all_unreserved_ports(samba_dcerpcd_t)
++        manage_files_pattern(samba_dcerpcd_t, smbd_var_run_t, smbd_var_run_t)
++')
++
+ 
+ ########################################
+ #

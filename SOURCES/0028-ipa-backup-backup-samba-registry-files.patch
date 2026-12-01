@@ -1,0 +1,42 @@
+From f82a8548811cd19e3a9e3100506a976f6d498e0b Mon Sep 17 00:00:00 2001
+From: Florence Blanc-Renaud <flo@redhat.com>
+Date: Mon, 9 Nov 2026 14:06:14 +0100
+Subject: [PATCH] ipa-backup: backup samba registry files
+
+The ipa-backup must backup samba configuration changes
+(all the .tdb files in /var/lib/samba and /var/lib/samba/private).
+
+Fixes: https://codeberg.org/freeipa/freeipa/issues/10123
+Signed-off-by: Florence Blanc-Renaud <flo@redhat.com>
+Reviewed-By: Alexander Bokovoy <abbra@users.noreply.github.com>
+---
+ ipaserver/install/ipa_backup.py | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/ipaserver/install/ipa_backup.py b/ipaserver/install/ipa_backup.py
+index bd4ca339633ee31ae11631b07022fbafe97d23c4..e5fbd27d901f511620ce859715b08b5aec7cf0fc 100644
+--- a/ipaserver/install/ipa_backup.py
++++ b/ipaserver/install/ipa_backup.py
+@@ -347,6 +347,19 @@ class Backup(admintool.AdminTool):
+                 # create backup of auth configuration
+                 auth_backup_path = os.path.join(paths.VAR_LIB_IPA, 'auth_backup')
+                 tasks.backup_auth_configuration(auth_backup_path)
++
++                # Add samba registry files
++                for smbpath in (paths.SAMBA_DIR,
++                                os.path.join(paths.SAMBA_DIR, "private")):
++                    if os.path.isdir(smbpath):
++                        tdb_files = [
++                            os.path.join(smbpath, tdb_file)
++                            for tdb_file in os.listdir(smbpath)
++                            if tdb_file.endswith(".tdb")
++                        ]
++                        for tdb_file in tdb_files:
++                            self.files.append(tdb_file)
++
+                 self.file_backup(options)
+ 
+             if options.data_only:
+-- 
+2.56.0
+
