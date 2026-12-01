@@ -229,7 +229,7 @@
 
 Name:           %{package_name}
 Version:        %{IPA_VERSION}
-Release:        1%{?rc_version:.%rc_version}%{?dist}.1
+Release:        1%{?rc_version:.%rc_version}%{?dist}.2
 Summary:        The Identity, Policy and Audit system
 
 License:        GPL-3.0-or-later
@@ -264,6 +264,16 @@ Patch0012:      0012-webui-remove-redirect-from-password-reset-page.patch
 Patch0013:      0013-ipatests-skip-test_external_ca_with_too_small_key-in.patch
 Patch0014:      0014-ipatests-remove-userspace-fake-FIPS-mode.patch
 Patch0015:      0015-ipatests-refresh-SSSD-cache-on-SSH-target-in-test_hb.patch
+Patch0016:      0016-kdb-fix-password-expiration-exemptions-for-passwordl.patch
+Patch0017:      0017-adtrust-serve-DCE-RPC-over-TCP-with-a-standalone-sam.patch
+Patch0018:      0018-selinux-let-systemd-run-samba-dcerpcd-on-a-trust-con.patch
+Patch0019:      0019-ipa-pwd-extop-cap-password-expiration-on-modify-with.patch
+Patch0020:      0020-ipatests-test-password-expiration-cap-on-modify-with.patch
+Patch0021:      0021-util-parse-all-GeneralizedTime-forms-in-ipapwd_genti.patch
+Patch0022:      0022-ipa-pwd-extop-reject-out-of-policy-password-expirati.patch
+Patch0023:      0023-ipa-backup-backup-samba-registry-files.patch
+Patch0024:      0024-CVE-2026-108122.patch
+Patch0025:      0025-Multiple-CVE-Patches.patch
 Patch1001:      1001-Change-branding-to-IPA-and-Identity-Management.patch
 Patch1002:      1002-Revert-Replace-netifaces-with-ifaddr.patch
 Patch1003:      1003-Revert-custodia-do-not-use-deprecated-jwcrypto-wrapp.patch
@@ -2072,6 +2082,17 @@ fi
 %endif
 
 %changelog
+* Wed Nov 18 2026 David Hanina <dhanina@redhat.com> - 4.13.4-1.2
+- Resolves: RHEL-302709 ipa user-add allows setting password expiration
+- Resolves: RHEL-302705 Trust controller does not serve DCE/RPC over TCP (no endpoint mapper on 135); Samba 4.23 IPA members fail with NT_STATUS_CONNECTION_REFUSED and SMB auth breaks
+- Resolves: RHEL-302639 CVE-2026-115423 ipa: freeipa: unrestricted secret-attribute SEARCH grant permits authenticated value reconstruction
+- Resolves: RHEL-285803 kadmin/changepw exemption is bypassed by the new ipa_kdcpolicy_check_as() password-expiration check
+- Resolves: RHEL-280600 CVE-2026-109159 ipa: FreeIPA: targattrfilters restriction on service creation does not prevent unconstrained-delegation principals from working regardless of directory location
+- Resolves: RHEL-280567 CVE-2026-90958 ipa: FreeIPA: SMB/NTLM authentication bypasses account lockout (krbLoginFailedCount not incremented)
+- Resolves: RHEL-279594 CVE-2026-108122 ipa: freeipa: predictable all-zero NT hash accepted for Samba pass-the-hash authentication when NTHash generation is disabled
+- Resolves: RHEL-279087 CVE-2026-107934 ipa: FreeIPA: krbPrincipalMatch uniqueness bypass via whitespace-padded Kerberos principal names (incomplete fix of CVE-2025-4404 / CVE-2025-7493)
+- Resolves: RHEL-272422 CVE-2026-102498 ipa: FreeIPA: anonymous VLV proxy ACI and delegated cn=config Add permission allow unauthenticated LDAP client to assume the admin identity
+
 * Mon Oct 12 2026 David Hanina <dhanina@redhat.com> - 4.13.4-1.1
 - Resolves: RHEL-277804 [Cursor Automated] Include latest fixes in python3-ipatests package
 - Resolves: RHEL-261484 ipa: IdM/FreeIPA Web UI - Client-side open redirect in reset_password.html
